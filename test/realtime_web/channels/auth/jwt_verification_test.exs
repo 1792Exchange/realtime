@@ -614,6 +614,56 @@ defmodule RealtimeWeb.JwtVerificationTest do
     end
   end
 
+  describe "verify/3 with ML-DSA (RFC 9964)" do
+    # Tokens signed with ML-DSA-65; see generate-vectors.mjs in the vector set's source.
+    @ml_dsa File.read!("test/fixtures/mldsa-vectors.json") |> Jason.decode!()
+
+    test "accepts a valid ML-DSA-65 token from an AKP JWK" do
+      %{"tokens" => %{"valid" => token}, "jwks" => jwks, "claims" => claims} = @ml_dsa
+
+      assert {:ok, %{"sub" => sub, "role" => "authenticated"}} = JwtVerification.verify(token, @jwt_secret, jwks)
+      assert sub == claims["sub"]
+    end
+
+    test "rejects a tampered ML-DSA token" do
+      assert JwtVerification.verify(@ml_dsa["tokens"]["tampered"], @jwt_secret, @ml_dsa["jwks"]) ==
+               {:error, :signature_error}
+    end
+
+    test "rejects a token signed by another ML-DSA key under our kid" do
+      assert JwtVerification.verify(@ml_dsa["tokens"]["foreign_key"], @jwt_secret, @ml_dsa["jwks"]) ==
+               {:error, :signature_error}
+    end
+
+    test "rejects an unknown kid without falling back to the jwt_secret" do
+      assert {:error, {:error_generating_signer, _kid}} =
+               JwtVerification.verify(@ml_dsa["tokens"]["unknown_kid"], @jwt_secret, @ml_dsa["jwks"])
+    end
+
+    test "rejects an expired ML-DSA token" do
+      assert {:error, [message: _, claim: "exp", claim_val: _]} =
+               JwtVerification.verify(@ml_dsa["tokens"]["expired"], @jwt_secret, @ml_dsa["jwks"])
+    end
+
+    test "rejects when the AKP key under the kid is for another parameter set" do
+      jwks = update_in(@ml_dsa["jwks"], ["keys", Access.all(), "alg"], fn _ -> "ML-DSA-44" end)
+
+      assert {:error, {:error_generating_signer, _kid}} =
+               JwtVerification.verify(@ml_dsa["tokens"]["valid"], @jwt_secret, jwks)
+    end
+
+    test "rejects when there is no JWKS" do
+      assert JwtVerification.verify(@ml_dsa["tokens"]["valid"], @jwt_secret, nil) ==
+               {:error, :error_generating_signer}
+    end
+
+    test "rejects an AKP key whose public key is the wrong length" do
+      jwks = update_in(@ml_dsa["jwks"], ["keys", Access.all(), "pub"], fn _ -> "AAAA" end)
+
+      assert JwtVerification.verify(@ml_dsa["tokens"]["valid"], @jwt_secret, jwks) == {:error, :signature_error}
+    end
+  end
+
   describe "verify/3 with :jwt_denied_algorithms" do
     @ed25519_jwks %{
       "keys" => [
@@ -725,6 +775,23 @@ defmodule RealtimeWeb.JwtVerificationTest do
       deny(["ES256"])
 
       assert {:error, :signature_error} = JwtVerification.verify(@es384_alg_p256_token, @jwt_secret, @p256_jwks)
+    end
+  end
+
+  describe "verify/3 with :jwt_denied_algorithms and ML-DSA" do
+    @ml_dsa File.read!("test/fixtures/mldsa-vectors.json") |> Jason.decode!()
+
+    test "rejects an ML-DSA-65 token when ML-DSA-65 is denied" do
+      deny(["ML-DSA-65"])
+
+      assert JwtVerification.verify(@ml_dsa["tokens"]["valid"], @jwt_secret, @ml_dsa["jwks"]) ==
+               {:error, :error_generating_signer}
+    end
+
+    test "accepts an ML-DSA-65 token when only another parameter set is denied" do
+      deny(["ML-DSA-44", "ML-DSA-87"])
+
+      assert {:ok, _claims} = JwtVerification.verify(@ml_dsa["tokens"]["valid"], @jwt_secret, @ml_dsa["jwks"])
     end
   end
 

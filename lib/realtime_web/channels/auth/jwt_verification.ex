@@ -45,8 +45,11 @@ defmodule RealtimeWeb.JwtVerification do
   # by RFC-conformant libraries arrive with the former spelling.
   @ed_algorithms ["Ed25519", "Ed448", "EdDSA"]
   @ed_curves ["Ed25519", "Ed448"]
+  # RFC 9964. JOSE has no ML-DSA signer, so these are verified with :crypto against AKP keys.
+  @ml_dsa_algorithms %{"ML-DSA-44" => :mldsa44, "ML-DSA-65" => :mldsa65, "ML-DSA-87" => :mldsa87}
 
-  @supported_algorithms @hs_algorithms ++ @rs_algorithms ++ @es_algorithms ++ @ed_algorithms
+  @supported_algorithms @hs_algorithms ++
+                          @rs_algorithms ++ @es_algorithms ++ @ed_algorithms ++ Map.keys(@ml_dsa_algorithms)
 
   @doc """
   Algorithms this module can verify.
@@ -69,8 +72,7 @@ defmodule RealtimeWeb.JwtVerification do
     with {:ok, _claims} <- check_claims_format(token),
          {:ok, header} <- check_header_format(token),
          :ok <- check_algorithm_accepted(header),
-         {:ok, signer} <- generate_signer(header, jwt_secret, jwt_jwks),
-         {:ok, claims} <- JwtAuthToken.verify_and_validate(token, signer) do
+         {:ok, claims} <- verify_and_validate(token, header, jwt_secret, jwt_jwks) do
       # JWT spec allows exp and iat to be a decimal number. This is uncommon
       # though, so most implementation round them to integer to avoid unexpected
       # type errors. So, we round it before returning.
@@ -81,6 +83,48 @@ defmodule RealtimeWeb.JwtVerification do
   end
 
   def verify(_token, _jwt_secret, _jwt_jwks), do: {:error, :not_a_string}
+
+  defp verify_and_validate(token, %{"alg" => alg} = header, _jwt_secret, jwt_jwks)
+       when is_map_key(@ml_dsa_algorithms, alg) do
+    with {:ok, claims} <- verify_ml_dsa_signature(token, header, jwt_jwks) do
+      JwtAuthToken.validate(claims)
+    end
+  end
+
+  defp verify_and_validate(token, header, jwt_secret, jwt_jwks) do
+    with {:ok, signer} <- generate_signer(header, jwt_secret, jwt_jwks) do
+      JwtAuthToken.verify_and_validate(token, signer)
+    end
+  end
+
+  # Only an AKP key with this kid and alg is tried: no fallback to jwt_secret or to other keys.
+  defp verify_ml_dsa_signature(token, %{"alg" => alg, "kid" => kid}, %{"keys" => keys})
+       when is_binary(kid) and is_list(keys) do
+    case Enum.find(keys, &(&1["kty"] == "AKP" and &1["alg"] == alg and &1["kid"] == kid)) do
+      %{"pub" => pub} when is_binary(pub) ->
+        if ml_dsa_signature_valid?(token, @ml_dsa_algorithms[alg], pub),
+          do: Joken.peek_claims(token),
+          else: {:error, :signature_error}
+
+      _ ->
+        {:error, {:error_generating_signer, kid}}
+    end
+  end
+
+  defp verify_ml_dsa_signature(_token, _header, _jwt_jwks), do: {:error, :error_generating_signer}
+
+  defp ml_dsa_signature_valid?(token, crypto_alg, pub) do
+    with [header, payload, signature] <- String.split(token, "."),
+         {:ok, signature} <- Base.url_decode64(signature, padding: false),
+         {:ok, public_key} <- Base.url_decode64(pub, padding: false) do
+      # Raises on a key of the wrong length for the parameter set.
+      :crypto.verify(crypto_alg, :none, header <> "." <> payload, signature, public_key, [])
+    else
+      _ -> false
+    end
+  rescue
+    ErlangError -> false
+  end
 
   defp check_claims_format(token) do
     case Joken.peek_claims(token) do
