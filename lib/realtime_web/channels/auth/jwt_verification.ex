@@ -123,7 +123,8 @@ defmodule RealtimeWeb.JwtVerification do
       _ -> false
     end
   rescue
-    ErlangError -> false
+    # :crypto raises ErlangError for most bad input, but a bare :badarg surfaces as ArgumentError.
+    _ in [ErlangError, ArgumentError] -> false
   end
 
   defp check_claims_format(token) do
